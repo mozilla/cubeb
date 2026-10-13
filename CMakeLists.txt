@@ -470,6 +470,10 @@ if(BUILD_TESTS)
   cubeb_add_test(utils)
   cubeb_add_test(ring_buffer)
   cubeb_add_test(device_changed_callback)
+
+  if(USE_OPENSL OR USE_AAUDIO)
+    cubeb_add_test(android_communication)
+  endif()
 endif()
 
 if(BUILD_TOOLS)
