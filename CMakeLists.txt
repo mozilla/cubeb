@@ -269,7 +269,9 @@ if(USE_SNDIO)
 endif()
 
 if(USE_AAUDIO)
-  target_sources(cubeb PRIVATE src/cubeb_aaudio.cpp)
+  target_sources(cubeb PRIVATE
+    src/cubeb_aaudio.cpp
+    src/cubeb-jni.cpp)
   target_compile_definitions(cubeb PRIVATE USE_AAUDIO)
 
   # set this definition to enable low latency mode. Possibly bad for battery
