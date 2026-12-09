@@ -948,6 +948,12 @@ has_output(cubeb_stream * stm)
   return stm->output_stream_params.rate != 0;
 }
 
+bool
+has_real_output(cubeb_stream * stm)
+{
+  return has_output(stm) && !stm->has_dummy_output;
+}
+
 double
 stream_to_mix_samplerate_ratio(cubeb_stream_params & stream,
                                cubeb_stream_params & mixer)
@@ -1010,8 +1016,8 @@ frames_to_hns(uint32_t rate, uint32_t frames)
 static size_t
 frames_to_bytes_before_mix(cubeb_stream * stm, size_t frames)
 {
-  // This is called only when we has a output client.
-  XASSERT(has_output(stm));
+  // This is called only when we have a real output client.
+  XASSERT(has_real_output(stm));
   return stm->output_stream_params.channels * stm->bytes_per_sample * frames;
 }
 
@@ -1026,7 +1032,7 @@ refill(cubeb_stream * stm, void * input_buffer, long input_frames_count,
   /* If we need to upmix after resampling, resample into the mix buffer to
      avoid a copy. Avoid exposing output if it is a dummy stream. */
   void * dest = nullptr;
-  if (has_output(stm) && !stm->has_dummy_output) {
+  if (has_real_output(stm)) {
     if (stm->output_mixer) {
       dest = stm->mix_buffer.data();
     } else {
@@ -1062,9 +1068,9 @@ refill(cubeb_stream * stm, void * input_buffer, long input_frames_count,
   /* If this is not true, there will be glitches.
      It is alright to have produced less frames if we are draining, though. */
   XASSERT(out_frames == output_frames_needed || stm->draining ||
-          !has_output(stm) || stm->has_dummy_output);
+          !has_real_output(stm));
 
-  if (has_output(stm) && !stm->has_dummy_output && volume != 1.0) {
+  if (has_real_output(stm) && volume != 1.0) {
     // Adjust the output volume.
     // Note: This could be integrated with the remixing below.
     long out_samples = out_frames * stm->output_stream_params.channels;
@@ -1094,7 +1100,7 @@ refill(cubeb_stream * stm, void * input_buffer, long input_frames_count,
 
   // We don't bother mixing dummy output as it will be silenced, otherwise mix
   // output if needed
-  if (!stm->has_dummy_output && has_output(stm) && stm->output_mixer) {
+  if (has_real_output(stm) && stm->output_mixer) {
     XASSERT(dest == stm->mix_buffer.data());
     size_t dest_size =
         out_frames * stm->output_stream_params.channels * stm->bytes_per_sample;
@@ -2687,29 +2693,6 @@ setup_wasapi_stream(cubeb_stream * stm)
     }
   }
 
-  // If we don't have an output device but are requesting a loopback device,
-  // we attempt to open that same device in output mode in order to drive the
-  // loopback via the output events.
-  stm->has_dummy_output = false;
-  if (!has_output(stm) &&
-      stm->input_stream_params.prefs & CUBEB_STREAM_PREF_LOOPBACK) {
-    stm->output_stream_params.rate = stm->input_stream_params.rate;
-    stm->output_stream_params.channels = stm->input_stream_params.channels;
-    stm->output_stream_params.layout = stm->input_stream_params.layout;
-    if (stm->input_device_id) {
-      if (std::unique_ptr<wchar_t[]> tmp =
-              copy_wide_string(stm->input_device_id.get())) {
-        XASSERT(!selected_output_device_id);
-        selected_output_device_id = std::move(tmp);
-      } else {
-        LOG("Failed to copy device identifier while copying input stream "
-            "configuration to output stream configuration to drive loopback.");
-        return CUBEB_ERROR;
-      }
-    }
-    stm->has_dummy_output = true;
-  }
-
   if (has_output(stm)) {
     LOG("(%p) Setup render: device=%p", stm, selected_output_device_id.get());
     rv = setup_wasapi_stream_one_side(
@@ -2774,8 +2757,8 @@ setup_wasapi_stream(cubeb_stream * stm)
 
   stm->resampler.reset(cubeb_resampler_create(
       stm, has_input(stm) ? &input_params : nullptr,
-      has_output(stm) && !stm->has_dummy_output ? &output_params : nullptr,
-      target_sample_rate, wasapi_data_callback, stm->user_ptr,
+      has_real_output(stm) ? &output_params : nullptr, target_sample_rate,
+      wasapi_data_callback, stm->user_ptr,
       stm->voice ? CUBEB_RESAMPLER_QUALITY_VOIP
                  : CUBEB_RESAMPLER_QUALITY_DESKTOP,
       CUBEB_RESAMPLER_RECLOCK_NONE));
@@ -2811,7 +2794,7 @@ setup_wasapi_stream(cubeb_stream * stm)
   }
 
   // Create output mixer.
-  if (has_output(stm) &&
+  if (has_real_output(stm) &&
       (stm->output_mix_params.layout != stm->output_stream_params.layout ||
        stm->output_mix_params.channels != stm->output_stream_params.channels)) {
     if (stm->output_mix_params.layout == CUBEB_LAYOUT_UNDEFINED) {
@@ -2829,7 +2812,7 @@ setup_wasapi_stream(cubeb_stream * stm)
     // Input is up/down mixed when depacketized in get_input_buffer.
     stm->mix_buffer.resize(
         frames_to_bytes_before_mix(stm, stm->output_buffer_frame_count));
-  } else if (has_output(stm)) {
+  } else if (has_real_output(stm)) {
     LOG("(%p) Output mixer not needed", stm);
   }
 
@@ -2892,6 +2875,26 @@ wasapi_stream_init(cubeb * context, cubeb_stream ** stream,
     stm->output_stream_params = *output_stream_params;
     stm->output_device_id =
         utf8_to_wstr(reinterpret_cast<char const *>(output_device));
+  } else if (stm->input_stream_params.prefs & CUBEB_STREAM_PREF_LOOPBACK) {
+    // If we don't have an output device but are requesting a loopback device,
+    // we attempt to open that same device in output mode in order to drive the
+    // loopback via the output events.
+    stm->output_stream_params.format = stm->input_stream_params.format;
+    stm->output_stream_params.rate = stm->input_stream_params.rate;
+    stm->output_stream_params.channels = stm->input_stream_params.channels;
+    stm->output_stream_params.layout = stm->input_stream_params.layout;
+    stm->output_stream_params.prefs = static_cast<cubeb_stream_prefs>(
+        stm->input_stream_params.prefs &
+        (CUBEB_STREAM_PREF_DISABLE_DEVICE_SWITCHING | CUBEB_STREAM_PREF_VOICE));
+    if (stm->input_device_id) {
+      stm->output_device_id = copy_wide_string(stm->input_device_id.get());
+      if (!stm->output_device_id) {
+        LOG("Failed to copy device identifier while copying input stream "
+            "configuration to output stream configuration to drive loopback.");
+        return CUBEB_ERROR;
+      }
+    }
+    stm->has_dummy_output = true;
   }
 
   if (stm->output_stream_params.prefs & CUBEB_STREAM_PREF_VOICE ||
@@ -3212,7 +3215,7 @@ wasapi_stream_get_position(cubeb_stream * stm, uint64_t * position)
   XASSERT(stm && position);
   auto_lock lock(stm->stream_reset_lock);
 
-  if (!has_output(stm)) {
+  if (!has_real_output(stm)) {
     return CUBEB_ERROR;
   }
 
@@ -3246,7 +3249,7 @@ wasapi_stream_get_latency(cubeb_stream * stm, uint32_t * latency)
 {
   XASSERT(stm && latency);
 
-  if (!has_output(stm)) {
+  if (!has_real_output(stm)) {
     return CUBEB_ERROR;
   }
 
@@ -3307,7 +3310,7 @@ wasapi_stream_set_volume(cubeb_stream * stm, float volume)
 {
   auto_lock lock(stm->stream_reset_lock);
 
-  if (!has_output(stm)) {
+  if (!has_real_output(stm)) {
     return CUBEB_ERROR;
   }
 
