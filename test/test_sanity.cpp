@@ -12,6 +12,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <limits>
 #include <math.h>
 #include <mutex>
 #include <stdio.h>
@@ -240,6 +241,20 @@ TEST(cubeb, configure_stream)
 
   r = cubeb_stream_set_volume(stream, 1.0f);
   ASSERT_TRUE(r == 0 || r == CUBEB_ERROR_NOT_SUPPORTED);
+
+  ASSERT_EQ(cubeb_stream_set_volume(stream, -0.1f),
+            CUBEB_ERROR_INVALID_PARAMETER);
+  ASSERT_EQ(cubeb_stream_set_volume(stream, 1.1f),
+            CUBEB_ERROR_INVALID_PARAMETER);
+  ASSERT_EQ(
+      cubeb_stream_set_volume(stream, std::numeric_limits<float>::quiet_NaN()),
+      CUBEB_ERROR_INVALID_PARAMETER);
+  ASSERT_EQ(
+      cubeb_stream_set_volume(stream, std::numeric_limits<float>::infinity()),
+      CUBEB_ERROR_INVALID_PARAMETER);
+  ASSERT_EQ(
+      cubeb_stream_set_volume(stream, -std::numeric_limits<float>::infinity()),
+      CUBEB_ERROR_INVALID_PARAMETER);
 
   r = cubeb_stream_set_name(stream, "test 2");
   ASSERT_TRUE(r == 0 || r == CUBEB_ERROR_NOT_SUPPORTED);
