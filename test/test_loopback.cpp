@@ -552,6 +552,13 @@ run_loopback_silence_test(bool is_float)
   std::unique_ptr<cubeb_stream, decltype(&cubeb_stream_destroy)>
       cleanup_input_stream_at_exit(input_stream, cubeb_stream_destroy);
 
+  ASSERT_EQ(cubeb_stream_set_volume(input_stream, 0.5f), CUBEB_ERROR);
+  uint64_t position = 0;
+  ASSERT_EQ(cubeb_stream_get_position(input_stream, &position), CUBEB_ERROR);
+  uint32_t output_latency = 0;
+  ASSERT_EQ(cubeb_stream_get_latency(input_stream, &output_latency),
+            CUBEB_ERROR);
+
   cubeb_stream_start(input_stream);
   delay(300);
   cubeb_stream_stop(input_stream);
