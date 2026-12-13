@@ -2392,6 +2392,65 @@ audiounit_set_buffer_size(cubeb_stream * stm, uint32_t new_size_frames,
 }
 
 static int
+audiounit_set_max_frames_per_slice(cubeb_stream * stm, io_side side)
+{
+  AudioUnit au = stm->output_unit;
+  AudioUnitScope buffer_scope = kAudioUnitScope_Input;
+  AudioUnitElement au_element = AU_OUT_BUS;
+
+  if (side == io_side::INPUT) {
+    au = stm->input_unit;
+    buffer_scope = kAudioUnitScope_Output;
+    au_element = AU_IN_BUS;
+  }
+
+  /* Do not cap MaximumFramesPerSlice to stm->latency_frames. A device (such as
+   * AirPods over Bluetooth) may run with or dynamically switch to a larger
+   * buffer slice than requested (e.g., 256+ frames when 128 or 240 frames were
+   * requested). If MaximumFramesPerSlice is smaller than the slice delivered by
+   * the HAL, AUHAL rejects render calls with
+   * kAudioUnitErr_TooManyFramesToProcess and the stream stays silent. */
+  const uint32_t DEFAULT_MAX_FRAMES_PER_SLICE = 4096;
+  UInt32 max_frames_per_slice =
+      max<UInt32>(stm->latency_frames, DEFAULT_MAX_FRAMES_PER_SLICE);
+
+  UInt32 device_buffer_frames = 0;
+  UInt32 size = sizeof(device_buffer_frames);
+  OSStatus r = AudioUnitGetProperty(au, kAudioDevicePropertyBufferFrameSize,
+                                    buffer_scope, au_element,
+                                    &device_buffer_frames, &size);
+  if (r != noErr) {
+    LOG("AudioUnitGetProperty/%s/kAudioDevicePropertyBufferFrameSize rv=%d",
+        to_string(side), r);
+  } else {
+    max_frames_per_slice =
+        max<UInt32>(max_frames_per_slice, device_buffer_frames);
+  }
+
+  UInt32 current_max_frames = 0;
+  size = sizeof(current_max_frames);
+  r = AudioUnitGetProperty(au, kAudioUnitProperty_MaximumFramesPerSlice,
+                           kAudioUnitScope_Global, au_element,
+                           &current_max_frames, &size);
+  if (r == noErr) {
+    max_frames_per_slice =
+        max<UInt32>(max_frames_per_slice, current_max_frames);
+  }
+
+  r = AudioUnitSetProperty(au, kAudioUnitProperty_MaximumFramesPerSlice,
+                           kAudioUnitScope_Global, au_element,
+                           &max_frames_per_slice, sizeof(UInt32));
+  if (r != noErr) {
+    LOG("AudioUnitSetProperty/%s/kAudioUnitProperty_MaximumFramesPerSlice "
+        "rv=%d",
+        to_string(side), r);
+    return CUBEB_ERROR;
+  }
+
+  return CUBEB_OK;
+}
+
+static int
 audiounit_configure_input(cubeb_stream * stm)
 {
   assert(stm && stm->input_unit);
@@ -2446,13 +2505,8 @@ audiounit_configure_input(cubeb_stream * stm)
   }
 
   /* Frames per buffer in the input callback. */
-  r = AudioUnitSetProperty(
-      stm->input_unit, kAudioUnitProperty_MaximumFramesPerSlice,
-      kAudioUnitScope_Global, AU_IN_BUS, &stm->latency_frames, sizeof(UInt32));
-  if (r != noErr) {
-    LOG("AudioUnitSetProperty/input/kAudioUnitProperty_MaximumFramesPerSlice "
-        "rv=%d",
-        r);
+  r = audiounit_set_max_frames_per_slice(stm, io_side::INPUT);
+  if (r != CUBEB_OK) {
     return CUBEB_ERROR;
   }
 
@@ -2560,14 +2614,9 @@ audiounit_configure_output(cubeb_stream * stm)
     return CUBEB_ERROR;
   }
 
-  /* Frames per buffer in the input callback. */
-  r = AudioUnitSetProperty(
-      stm->output_unit, kAudioUnitProperty_MaximumFramesPerSlice,
-      kAudioUnitScope_Global, AU_OUT_BUS, &stm->latency_frames, sizeof(UInt32));
-  if (r != noErr) {
-    LOG("AudioUnitSetProperty/output/kAudioUnitProperty_MaximumFramesPerSlice "
-        "rv=%d",
-        r);
+  /* Frames per buffer in the output callback. */
+  r = audiounit_set_max_frames_per_slice(stm, io_side::OUTPUT);
+  if (r != CUBEB_OK) {
     return CUBEB_ERROR;
   }
 
