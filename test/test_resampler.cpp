@@ -14,12 +14,15 @@
 // #define ENABLE_NORMAL_LOG
 // #define ENABLE_VERBOSE_LOG
 #include "common.h"
+#include "cubeb_reclock.h"
 #include "cubeb_resampler_internal.h"
 #include "gtest/gtest.h"
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <queue>
+#include <random>
 #include <stdio.h>
 #include <thread>
 
@@ -1900,5 +1903,556 @@ TEST(cubeb, resampler_typical_uses)
   cv.wait(lock, [&] { return task_count == 0; });
   cubeb_destroy(ctx);
 }
+namespace {
+
+const uint32_t reclock_channels = 2;
+
+enum reclock_signal { SIGNAL_SPEECH, SIGNAL_NOISE, SIGNAL_SILENCE };
+
+struct reclock_scenario {
+  uint32_t input_rate;
+  uint32_t target_rate;
+  uint32_t output_rate;
+  uint32_t input_block;
+  uint32_t output_block;
+  double ppm;
+  bool jitter;
+  bool stall;
+  reclock_signal signal;
+  double seconds;
+  double burst_at = -1.0;
+  long burst_frames = 0;
+  double merge_every = 0.0;
+};
+
+struct reclock_result {
+  bool created = false;
+  bool outputs_full = true;
+  long output_calls = 0;
+  long hard_events = 0;
+  long hard_events_after_warmup = 0;
+  reclock_counters counters;
+  long frames_in = 0;
+  long frames_handed = 0;
+  long cushion_end = 0;
+  long target = 0;
+  long max_headroom = 0;
+  std::vector<double> hard_times;
+  reclock_counters warmup_counters;
+  std::vector<std::pair<double, long>> target_trace;
+};
+
+struct reclock_null_quiet : public reclock_quiet_probe {
+  long quiet_prefix(long) const override { return 0; }
+};
+
+long
+reclock_copy_cb(cubeb_stream * /*stm*/, void * user_ptr, const void * input,
+                void * output, long frames)
+{
+  const uint32_t channels = *static_cast<uint32_t *>(user_ptr);
+  if (output) {
+    if (input) {
+      memcpy(output, input, frames * channels * sizeof(float));
+    } else {
+      memset(output, 0, frames * channels * sizeof(float));
+    }
+  }
+  return frames;
+}
+
+/* Deterministic pseudo-random value in [-1, 1) for a frame and channel. */
+double
+reclock_noise(long frame, uint32_t channel)
+{
+  uint64_t x =
+      static_cast<uint64_t>(frame) * 2 + channel + 0x9E3779B97F4A7C15ull;
+  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+  x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+  x ^= x >> 31;
+  return static_cast<double>(x >> 11) / 9007199254740992.0 * 2.0 - 1.0;
+}
+
+float
+reclock_sample(reclock_signal signal, uint32_t rate, long frame,
+               uint32_t channel)
+{
+  const long cycle = rate / 2;
+  const long burst = rate / 5;
+  switch (signal) {
+  case SIGNAL_SPEECH:
+    if (frame % cycle < burst) {
+      return 0.251f * static_cast<float>(sin(2.0 * 3.14159265358979323846 *
+                                             440.0 * frame / rate));
+    }
+    return 3e-4f * static_cast<float>(reclock_noise(frame, channel));
+  case SIGNAL_NOISE:
+    return 0.1f * static_cast<float>(reclock_noise(frame, channel));
+  case SIGNAL_SILENCE:
+    break;
+  }
+  return 0.0f;
+}
+
+long
+reclock_hard_total(const reclock_counters & c)
+{
+  return c.hard_inserts + c.hard_drops;
+}
+
+/* Runs a duplex resampler against a simulated input device whose clock runs
+ * at (1 + ppm * 1e-6) times its nominal rate, and an exact output device. */
+reclock_result
+reclock_simulate(const reclock_scenario & sc)
+{
+  reclock_result res;
+  const uint32_t ch = reclock_channels;
+  const double in_rate = sc.input_rate * (1.0 + sc.ppm * 1e-6);
+
+  cubeb_stream_params in_params = {};
+  in_params.format = CUBEB_SAMPLE_FLOAT32NE;
+  in_params.rate = sc.input_rate;
+  in_params.channels = ch;
+  in_params.prefs = CUBEB_STREAM_PREF_NONE;
+  cubeb_stream_params out_params = in_params;
+  out_params.rate = sc.output_rate;
+
+  uint32_t user_channels = ch;
+  cubeb_resampler * resampler = cubeb_resampler_create(
+      nullptr, &in_params, &out_params, sc.target_rate, reclock_copy_cb,
+      &user_channels, CUBEB_RESAMPLER_QUALITY_DEFAULT,
+      CUBEB_RESAMPLER_RECLOCK_INPUT);
+  if (!resampler) {
+    return res;
+  }
+  res.created = true;
+  const reclock_view * view = resampler->reclock_introspect();
+  EXPECT_NE(view, nullptr);
+  if (!view) {
+    cubeb_resampler_destroy(resampler);
+    return res;
+  }
+
+  std::mt19937 jitter_rng(99);
+  std::uniform_real_distribution<double> jitter_dist(-0.0015, 0.0015);
+  std::vector<float> pending;
+  pending.reserve(sc.input_block * ch);
+  std::vector<float> out(sc.output_block * ch);
+
+  long delivered = 0;
+  long chunks = 0;
+  long out_calls = 0;
+  double stall_offset = 0.0;
+  bool stalled = false;
+  bool burst_done = false;
+  bool held = false;
+  double next_merge = sc.merge_every;
+  bool warmup_taken = false;
+  double next_in = sc.input_block / in_rate;
+  double next_out = sc.output_block / static_cast<double>(sc.output_rate);
+
+  while (next_out < sc.seconds) {
+    if (next_in <= next_out) {
+      const double this_in = next_in;
+      chunks++;
+      const double jitter = sc.jitter ? jitter_dist(jitter_rng) : 0.0;
+      next_in = (chunks + 1) * sc.input_block / in_rate + jitter;
+      if (sc.merge_every > 0 && !held && this_in >= next_merge) {
+        held = true;
+        next_merge += sc.merge_every;
+        continue;
+      }
+      long block = sc.input_block * (held ? 2 : 1);
+      held = false;
+      if (!burst_done && sc.burst_frames > 0 && this_in >= sc.burst_at) {
+        block += sc.burst_frames;
+        burst_done = true;
+      }
+      for (long f = delivered; f < delivered + block; f++) {
+        for (uint32_t c = 0; c < ch; c++) {
+          pending.push_back(reclock_sample(sc.signal, sc.input_rate, f, c));
+        }
+      }
+      delivered += block;
+      continue;
+    }
+    if (sc.stall && !stalled && next_out >= 3.0) {
+      stalled = true;
+      stall_offset = 0.1;
+      next_out += stall_offset;
+      continue;
+    }
+
+    long count = static_cast<long>(pending.size() / ch);
+    if (!warmup_taken && next_out >= 2.0) {
+      warmup_taken = true;
+      res.warmup_counters = view->counters();
+    }
+    const long hard_before = reclock_hard_total(view->counters());
+    long rv = cubeb_resampler_fill(resampler,
+                                   pending.empty() ? nullptr : pending.data(),
+                                   &count, out.data(), sc.output_block);
+    if (rv != static_cast<long>(sc.output_block)) {
+      res.outputs_full = false;
+    }
+    EXPECT_EQ(count, static_cast<long>(pending.size() / ch));
+    pending.clear();
+
+    const long hard_delta = reclock_hard_total(view->counters()) - hard_before;
+    res.hard_events += hard_delta;
+    if (hard_delta) {
+      res.hard_times.push_back(next_out);
+    }
+    res.target_trace.emplace_back(next_out, view->policy().target());
+    if (next_out >= 2.0) {
+      res.hard_events_after_warmup += hard_delta;
+    }
+    out_calls++;
+    next_out = (out_calls + 1) * sc.output_block /
+                   static_cast<double>(sc.output_rate) +
+               stall_offset;
+  }
+
+  res.output_calls = out_calls;
+  res.counters = view->counters();
+  res.frames_in = view->frames_in();
+  res.frames_handed = view->frames_handed();
+  res.cushion_end = view->frames();
+  res.target = view->policy().target();
+  res.max_headroom = view->policy().max_headroom();
+  cubeb_resampler_destroy(resampler);
+  return res;
+}
+
+void
+expect_frames_conserved(const reclock_result & r)
+{
+  const reclock_counters & c = r.counters;
+  const long inserted =
+      c.startup_padded + c.hard_inserted_frames + c.soft_inserted_frames;
+  const long dropped =
+      c.startup_trimmed + c.hard_dropped_frames + c.soft_dropped_frames;
+  EXPECT_EQ(r.frames_in + inserted - dropped - r.frames_handed, r.cushion_end);
+  EXPECT_GE(r.cushion_end, 0);
+}
+
+struct reclock_topology {
+  uint32_t input_rate;
+  uint32_t target_rate;
+  uint32_t output_rate;
+};
+
+const reclock_topology reclock_topologies[] = {
+    {48000, 48000, 48000},
+    {44100, 48000, 48000},
+    {48000, 48000, 44100},
+    {44100, 48000, 44100},
+};
+
+struct reclock_blocks {
+  uint32_t input;
+  uint32_t output;
+};
+
+const reclock_blocks reclock_block_pairs[] = {
+    {128, 128},
+    {512, 512},
+    {441, 512},
+    {512, 128},
+};
+
+struct reclock_params_guard {
+  ~reclock_params_guard()
+  {
+    cubeb_resampler_set_reclock_params(20, 60, -50.0f, 1);
+  }
+};
+
+} // namespace
+
+TEST(cubeb, reclock_params_clamp)
+{
+  reclock_params_guard guard;
+
+  cubeb_resampler_set_reclock_params(0, 0, -200.0f, 7);
+  reclock_params p = get_reclock_params(48000);
+  EXPECT_EQ(p.target_ms, 1u);
+  EXPECT_EQ(p.max_ms, 6u);
+  EXPECT_FLOAT_EQ(p.silence_threshold_dbfs, -120.0f);
+  EXPECT_EQ(p.mode, reclock_mode_hard);
+
+  cubeb_resampler_set_reclock_params(900, 5000, 3.0f, 1);
+  p = get_reclock_params(48000);
+  EXPECT_EQ(p.target_ms, 500u);
+  EXPECT_EQ(p.max_ms, 1000u);
+  EXPECT_FLOAT_EQ(p.silence_threshold_dbfs, 0.0f);
+  EXPECT_EQ(p.mode, reclock_mode_silence_aware);
+
+  cubeb_resampler_set_reclock_params(30, 10, -40.0f, 0);
+  p = get_reclock_params(48000);
+  EXPECT_EQ(p.target_ms, 30u);
+  EXPECT_EQ(p.max_ms, 35u);
+  EXPECT_FLOAT_EQ(p.silence_threshold_dbfs, -40.0f);
+  EXPECT_EQ(p.mode, reclock_mode_hard);
+}
+
+TEST(cubeb, reclock_only_wraps_input_duplex)
+{
+  cubeb_stream_params in_params = {};
+  in_params.format = CUBEB_SAMPLE_FLOAT32NE;
+  in_params.rate = 44100;
+  in_params.channels = 2;
+  in_params.prefs = CUBEB_STREAM_PREF_NONE;
+  cubeb_stream_params out_params = in_params;
+  out_params.rate = 48000;
+  uint32_t user_channels = 2;
+
+  cubeb_resampler * none = cubeb_resampler_create(
+      nullptr, &in_params, &out_params, 48000, reclock_copy_cb, &user_channels,
+      CUBEB_RESAMPLER_QUALITY_DEFAULT, CUBEB_RESAMPLER_RECLOCK_NONE);
+  ASSERT_NE(none, nullptr);
+  EXPECT_EQ(none->reclock_introspect(), nullptr);
+  cubeb_resampler_destroy(none);
+
+  cubeb_resampler * input_only = cubeb_resampler_create(
+      nullptr, &in_params, nullptr, 48000, reclock_copy_cb, &user_channels,
+      CUBEB_RESAMPLER_QUALITY_DEFAULT, CUBEB_RESAMPLER_RECLOCK_INPUT);
+  ASSERT_NE(input_only, nullptr);
+  EXPECT_EQ(input_only->reclock_introspect(), nullptr);
+  cubeb_resampler_destroy(input_only);
+
+  cubeb_resampler * duplex = cubeb_resampler_create(
+      nullptr, &in_params, &out_params, 48000, reclock_copy_cb, &user_channels,
+      CUBEB_RESAMPLER_QUALITY_DEFAULT, CUBEB_RESAMPLER_RECLOCK_INPUT);
+  ASSERT_NE(duplex, nullptr);
+  EXPECT_NE(duplex->reclock_introspect(), nullptr);
+  cubeb_resampler_destroy(duplex);
+}
+
+TEST(cubeb, reclock_policy_sizes_and_window)
+{
+  reclock_params p = {48000, 20, 60, -50.0f, reclock_mode_hard};
+  reclock_policy policy(p);
+  reclock_null_quiet quiet;
+
+  policy.decide({512, 512, 512}, quiet);
+  EXPECT_EQ(policy.target(), 1072);
+
+  policy.decide({2000, 2512, 512}, quiet);
+  EXPECT_EQ(policy.target(), 2560);
+
+  for (int i = 0; i < 1400; i++) {
+    policy.decide({0, 1512, 512}, quiet);
+  }
+  EXPECT_EQ(policy.target(), 960);
+  EXPECT_EQ(policy.counters().hard_drops, 0);
+  EXPECT_EQ(policy.counters().hard_inserts, 0);
+
+  reclock_policy overflow(p);
+  overflow.decide({512, 512, 512}, quiet);
+  for (int i = 0; i < 250; i++) {
+    overflow.decide({0, 1512, 512}, quiet);
+  }
+  reclock_action action;
+  const long headroom = 5000;
+  for (int i = 0; i < 100 && action.type == reclock_action::kind::none; i++) {
+    action = overflow.decide({0, 512 + headroom, 512}, quiet);
+  }
+  EXPECT_EQ(action.type, reclock_action::kind::hard_overflow);
+  EXPECT_EQ(action.frames, headroom - overflow.target());
+
+  reclock_policy underrun(p);
+  underrun.decide({512, 512, 512}, quiet);
+  action = underrun.decide({0, 522, 512}, quiet);
+  EXPECT_EQ(action.type, reclock_action::kind::hard_underrun);
+  EXPECT_EQ(action.frames, underrun.target() + 512 - 522);
+}
+
+TEST(cubeb, reclock_no_hard_actions_without_drift)
+{
+  const double ppms[] = {0.0, 5.0, -5.0};
+  for (double ppm : ppms) {
+    for (const reclock_topology & t : reclock_topologies) {
+      for (const reclock_blocks & b : reclock_block_pairs) {
+        reclock_scenario sc = {
+            t.input_rate, t.target_rate, t.output_rate, b.input,      b.output,
+            ppm,          true,          false,         SIGNAL_NOISE, 6.0};
+        reclock_result r = reclock_simulate(sc);
+        ASSERT_TRUE(r.created);
+        EXPECT_TRUE(r.outputs_full);
+        EXPECT_EQ(r.hard_events_after_warmup, 0)
+            << "ppm " << ppm << " rates " << t.input_rate << "/"
+            << t.target_rate << "/" << t.output_rate << " blocks " << b.input
+            << "/" << b.output;
+        expect_frames_conserved(r);
+      }
+    }
+  }
+}
+
+TEST(cubeb, reclock_stall_causes_at_most_two_hard_actions)
+{
+  reclock_scenario sc = {48000, 48000, 48000, 512,          512,
+                         0.0,   true,  true,  SIGNAL_NOISE, 25.0};
+  reclock_result r = reclock_simulate(sc);
+  ASSERT_TRUE(r.created);
+  EXPECT_TRUE(r.outputs_full);
+  EXPECT_LE(r.hard_events, 2);
+  expect_frames_conserved(r);
+}
+
+TEST(cubeb, reclock_silence_aware_corrects_speech_without_hard_actions)
+{
+  const double ppms[] = {200.0, -200.0};
+  for (double ppm : ppms) {
+    for (const reclock_topology & t :
+         {reclock_topologies[0], reclock_topologies[1]}) {
+      reclock_scenario sc = {t.input_rate,  t.target_rate, t.output_rate, 128,
+                             128,           ppm,           false,         false,
+                             SIGNAL_SPEECH, 60.0};
+      reclock_result r = reclock_simulate(sc);
+      ASSERT_TRUE(r.created);
+      EXPECT_TRUE(r.outputs_full) << "ppm " << ppm << " in " << t.input_rate;
+      EXPECT_EQ(r.hard_events_after_warmup, 0)
+          << "ppm " << ppm << " in " << t.input_rate;
+      EXPECT_GT(
+          r.counters.soft_inserted_frames + r.counters.soft_dropped_frames, 0)
+          << "ppm " << ppm;
+      expect_frames_conserved(r);
+    }
+  }
+}
+
+TEST(cubeb, reclock_silence_aware_speech_512_blocks_long_drift)
+{
+  reclock_params_guard guard;
+  const double ppms[] = {200.0, -200.0};
+  for (double ppm : ppms) {
+    reclock_scenario sc = {48000, 48000, 48000, 512,           512,
+                           ppm,   false, false, SIGNAL_SPEECH, 300.0};
+    reclock_result r = reclock_simulate(sc);
+    ASSERT_TRUE(r.created);
+    EXPECT_TRUE(r.outputs_full);
+    EXPECT_EQ(r.hard_events_after_warmup, 0) << "ppm " << ppm;
+    EXPECT_GT(r.counters.soft_inserted_frames + r.counters.soft_dropped_frames,
+              0)
+        << "ppm " << ppm;
+    expect_frames_conserved(r);
+  }
+}
+
+TEST(cubeb, reclock_silence_aware_noise_still_takes_hard_actions)
+{
+  cubeb_resampler_set_reclock_params(10, 15, -50.0f,
+                                     reclock_mode_silence_aware);
+  reclock_params_guard guard;
+  const double ppms[] = {135.0, -135.0};
+  for (double ppm : ppms) {
+    reclock_scenario sc = {48000, 48000, 48000, 128,          128,
+                           ppm,   false, false, SIGNAL_NOISE, 300.0};
+    reclock_result r = reclock_simulate(sc);
+    ASSERT_TRUE(r.created);
+    EXPECT_TRUE(r.outputs_full);
+    EXPECT_GE(r.hard_events, 1) << "ppm " << ppm;
+    EXPECT_EQ(r.counters.soft_inserted_frames + r.counters.soft_dropped_frames,
+              0)
+        << "ppm " << ppm;
+    expect_frames_conserved(r);
+  }
+}
+
+TEST(cubeb, reclock_hard_mode_rate_matches_prediction)
+{
+  cubeb_resampler_set_reclock_params(10, 15, -50.0f, reclock_mode_hard);
+  reclock_params_guard guard;
+  const double seconds = 600.0;
+  const double ppms[] = {135.0, -135.0};
+  for (double ppm : ppms) {
+    reclock_scenario sc = {48000, 48000, 48000, 128,          128,
+                           ppm,   false, false, SIGNAL_NOISE, seconds};
+    reclock_result r = reclock_simulate(sc);
+    ASSERT_TRUE(r.created);
+    const long observed = r.hard_events;
+    const double drift_frames = seconds * 48000.0 * std::fabs(ppm) * 1e-6;
+    const double predicted = ppm > 0
+                                 ? drift_frames / (r.max_headroom - r.target)
+                                 : drift_frames / r.target;
+    fprintf(stderr, "reclock hard rate ppm %g: observed %ld predicted %.2f\n",
+            ppm, observed, predicted);
+    EXPECT_GE(observed, predicted / 2.0) << "ppm " << ppm;
+    EXPECT_LE(observed, predicted * 2.0) << "ppm " << ppm;
+    expect_frames_conserved(r);
+  }
+}
+
+TEST(cubeb, reclock_early_input_burst_is_trimmed_during_warmup)
+{
+  reclock_scenario sc = {48000, 48000, 48000,        512, 512, 0.0,
+                         false, false, SIGNAL_NOISE, 4.0, 1.0, 3600};
+  reclock_result r = reclock_simulate(sc);
+  ASSERT_TRUE(r.created);
+  EXPECT_TRUE(r.outputs_full);
+  EXPECT_EQ(r.hard_events, 0);
+  EXPECT_GE(r.counters.startup_trimmed, 3000);
+  EXPECT_LE(std::abs(r.cushion_end - r.target), 512);
+  expect_frames_conserved(r);
+}
+
+TEST(cubeb, reclock_late_input_burst_causes_one_hard_drop)
+{
+  cubeb_resampler_set_reclock_params(20, 60, -50.0f, reclock_mode_hard);
+  reclock_params_guard guard;
+  reclock_scenario sc = {48000, 48000, 48000,        512,  512,  0.0,
+                         false, false, SIGNAL_NOISE, 34.0, 30.0, 3600};
+  reclock_result r = reclock_simulate(sc);
+  ASSERT_TRUE(r.created);
+  EXPECT_TRUE(r.outputs_full);
+  ASSERT_EQ(r.hard_times.size(), 1u);
+  EXPECT_GE(r.hard_times[0], 30.0);
+  EXPECT_LE(r.hard_times[0], 32.0);
+  EXPECT_EQ(r.counters.hard_drops, 1);
+  EXPECT_EQ(r.counters.hard_dropped_frames, 3600);
+  long before = 0;
+  long after = 0;
+  for (const auto & entry : r.target_trace) {
+    if (before == 0 && entry.first >= 29.0) {
+      before = entry.second;
+    }
+    if (after == 0 && entry.first >= 31.0) {
+      after = entry.second;
+    }
+  }
+  EXPECT_NEAR(before, after, 1);
+  expect_frames_conserved(r);
+}
+
+TEST(cubeb, reclock_silence_aware_merged_callbacks_do_not_flip_direction)
+{
+  const double ppms[] = {135.0, -135.0};
+  for (double ppm : ppms) {
+    reclock_scenario sc = {48000, 48000,         48000, 512,  512, ppm, false,
+                           false, SIGNAL_SPEECH, 400.0, -1.0, 0,   7.0};
+    reclock_result r = reclock_simulate(sc);
+    ASSERT_TRUE(r.created);
+    EXPECT_TRUE(r.outputs_full) << "ppm " << ppm;
+    EXPECT_EQ(r.hard_events_after_warmup, 0) << "ppm " << ppm;
+    const long dropped_after =
+        r.counters.soft_dropped_frames - r.warmup_counters.soft_dropped_frames;
+    const long inserted_after = r.counters.soft_inserted_frames -
+                                r.warmup_counters.soft_inserted_frames;
+    fprintf(
+        stderr,
+        "reclock merged ppm %g: soft dropped %ld inserted %ld after warm-up\n",
+        ppm, dropped_after, inserted_after);
+    EXPECT_GT(dropped_after + inserted_after, 0) << "ppm " << ppm;
+    if (ppm < 0) {
+      EXPECT_EQ(dropped_after, 0) << "ppm " << ppm;
+    } else {
+      EXPECT_EQ(inserted_after, 0) << "ppm " << ppm;
+    }
+    expect_frames_conserved(r);
+  }
+}
+
 #undef NOMINMAX
 #undef DUMP_ARRAYS
