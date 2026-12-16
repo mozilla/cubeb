@@ -34,6 +34,7 @@ MOZ_END_STD_NAMESPACE
 #include "cubeb-speex-resampler.h"
 #include "cubeb/cubeb.h"
 #include "cubeb_log.h"
+#include "cubeb_reclock.h"
 #include "cubeb_resampler.h"
 #include "cubeb_utils.h"
 #include <stdio.h>
@@ -53,6 +54,9 @@ min_buffered_audio_frame(uint32_t sample_rate);
 
 int
 to_speex_quality(cubeb_resampler_quality q);
+
+reclock_params
+get_reclock_params(uint32_t rate);
 
 struct cubeb_resampler {
   virtual long fill(void * input_buffer, long * input_frames_count,

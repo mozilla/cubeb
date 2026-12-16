@@ -119,6 +119,19 @@ typedef struct {
 cubeb_resampler_stats
 cubeb_resampler_stats_get(cubeb_resampler * resampler);
 
+/**
+ * Sets the process-wide parameters of the input reclocking policy, read when a
+ * resampler with CUBEB_RESAMPLER_RECLOCK_INPUT is created. Out of range values
+ * are clamped.
+ * @param target_ms Target input buffering depth, in milliseconds.
+ * @param max_ms Input buffering depth above which frames are dropped.
+ * @param silence_threshold_dbfs Level below which a sample counts as quiet.
+ * @param mode 0 for hard corrections only, 1 to also correct during silence.
+ */
+void
+cubeb_resampler_set_reclock_params(uint32_t target_ms, uint32_t max_ms,
+                                   float silence_threshold_dbfs, int mode);
+
 #if defined(__cplusplus)
 }
 #endif

@@ -13,11 +13,45 @@
 #include "cubeb_resampler_internal.h"
 #include "cubeb_utils.h"
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+
+namespace {
+std::atomic<uint32_t> reclock_target_ms{20};
+std::atomic<uint32_t> reclock_max_ms{60};
+std::atomic<float> reclock_silence_threshold_dbfs{-50.0f};
+std::atomic<int> reclock_mode{reclock_mode_silence_aware};
+}
+
+void
+cubeb_resampler_set_reclock_params(uint32_t target_ms, uint32_t max_ms,
+                                   float silence_threshold_dbfs, int mode)
+{
+  target_ms = std::min(std::max(target_ms, 1u), 500u);
+  max_ms = std::min(std::max(max_ms, target_ms + 5), 1000u);
+  if (!(silence_threshold_dbfs >= -120.0f)) {
+    silence_threshold_dbfs = -120.0f;
+  }
+  silence_threshold_dbfs = std::min(silence_threshold_dbfs, 0.0f);
+  if (mode != reclock_mode_hard && mode != reclock_mode_silence_aware) {
+    mode = reclock_mode_hard;
+  }
+  reclock_target_ms.store(target_ms);
+  reclock_max_ms.store(max_ms);
+  reclock_silence_threshold_dbfs.store(silence_threshold_dbfs);
+  reclock_mode.store(mode);
+}
+
+reclock_params
+get_reclock_params(uint32_t rate)
+{
+  return {rate, reclock_target_ms.load(), reclock_max_ms.load(),
+          reclock_silence_threshold_dbfs.load(), reclock_mode.load()};
+}
 
 int
 to_speex_quality(cubeb_resampler_quality q)
