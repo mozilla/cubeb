@@ -68,6 +68,7 @@ struct cubeb_resampler {
     return output_frames;
   }
   virtual cubeb_resampler_stats stats() = 0;
+  virtual const reclock_view * reclock_introspect() const { return nullptr; }
   virtual ~cubeb_resampler() {}
 };
 
@@ -453,16 +454,82 @@ private:
   uint32_t leftover_samples;
 };
 
-/** This sits behind the C API and is more typed. */
+template <typename T> class reclocking_resampler : public cubeb_resampler {
+public:
+  reclocking_resampler(std::unique_ptr<cubeb_resampler> inner,
+                       const reclock_params & params, uint32_t channels)
+      : inner_(std::move(inner)), buffer_(params, channels)
+  {
+  }
+
+  ~reclocking_resampler()
+  {
+    const reclock_counters & c = buffer_.counters();
+    LOG("reclock: hard_inserts=%ld hard_drops=%ld hard_inserted=%ld "
+        "hard_dropped=%ld soft_inserted=%ld soft_dropped=%ld "
+        "startup_trimmed=%ld startup_padded=%ld",
+        c.hard_inserts, c.hard_drops, c.hard_inserted_frames,
+        c.hard_dropped_frames, c.soft_inserted_frames, c.soft_dropped_frames,
+        c.startup_trimmed, c.startup_padded);
+  }
+
+  long fill(void * input_buffer, long * input_frames_count,
+            void * output_buffer, long output_frames) override
+  {
+    long in_count =
+        (input_buffer && input_frames_count) ? *input_frames_count : 0;
+    buffer_.push(static_cast<const T *>(input_buffer), in_count);
+
+    long need = std::max(0L, inner_->input_needed_for_output(output_frames));
+    reclock_action action = buffer_.decide(need);
+    if (action.type == reclock_action::kind::hard_underrun ||
+        action.type == reclock_action::kind::hard_overflow) {
+      ALOG("reclock: %s of %ld frames (level %ld, need %ld, target %ld)",
+           action.type == reclock_action::kind::hard_underrun ? "underrun fill"
+                                                              : "overflow drop",
+           action.frames, buffer_.frames(), need, buffer_.policy().target());
+    }
+    buffer_.apply(action);
+
+    long inner_count = need;
+    long rv = inner_->fill(const_cast<T *>(buffer_.data()), &inner_count,
+                           output_buffer, output_frames);
+    buffer_.consume(need);
+
+    if (input_frames_count) {
+      *input_frames_count = in_count;
+    }
+    return rv;
+  }
+
+  long latency() override { return inner_->latency(); }
+
+  long input_latency() override { return inner_->input_latency(); }
+
+  long input_needed_for_output(long output_frames) override
+  {
+    return inner_->input_needed_for_output(output_frames);
+  }
+
+  cubeb_resampler_stats stats() override { return inner_->stats(); }
+
+  const reclock_view * reclock_introspect() const override { return &buffer_; }
+
+private:
+  std::unique_ptr<cubeb_resampler> inner_;
+  reclock_buffer<T> buffer_;
+};
+
+/** Creates the resampler for the requested rates, without reclocking. */
 template <typename T>
 cubeb_resampler *
-cubeb_resampler_create_internal(cubeb_stream * stream,
-                                cubeb_stream_params * input_params,
-                                cubeb_stream_params * output_params,
-                                unsigned int target_rate,
-                                cubeb_data_callback callback, void * user_ptr,
-                                cubeb_resampler_quality quality,
-                                cubeb_resampler_reclock reclock)
+cubeb_resampler_create_base_internal(cubeb_stream * stream,
+                                     cubeb_stream_params * input_params,
+                                     cubeb_stream_params * output_params,
+                                     unsigned int target_rate,
+                                     cubeb_data_callback callback,
+                                     void * user_ptr,
+                                     cubeb_resampler_quality quality)
 {
   std::unique_ptr<cubeb_resampler_speex_one_way<T>> input_resampler = nullptr;
   std::unique_ptr<cubeb_resampler_speex_one_way<T>> output_resampler = nullptr;
@@ -525,6 +592,29 @@ cubeb_resampler_create_internal(cubeb_stream * stream,
         nullptr, output_resampler.release(), stream, callback, user_ptr,
         direction, in_channels, target_rate);
   }
+}
+
+/** This sits behind the C API and is more typed. */
+template <typename T>
+cubeb_resampler *
+cubeb_resampler_create_internal(cubeb_stream * stream,
+                                cubeb_stream_params * input_params,
+                                cubeb_stream_params * output_params,
+                                unsigned int target_rate,
+                                cubeb_data_callback callback, void * user_ptr,
+                                cubeb_resampler_quality quality,
+                                cubeb_resampler_reclock reclock)
+{
+  cubeb_resampler * resampler = cubeb_resampler_create_base_internal<T>(
+      stream, input_params, output_params, target_rate, callback, user_ptr,
+      quality);
+  if (resampler && input_params && output_params &&
+      reclock == CUBEB_RESAMPLER_RECLOCK_INPUT) {
+    return new reclocking_resampler<T>(
+        std::unique_ptr<cubeb_resampler>(resampler),
+        get_reclock_params(input_params->rate), input_params->channels);
+  }
+  return resampler;
 }
 
 #endif /* CUBEB_RESAMPLER_INTERNAL */

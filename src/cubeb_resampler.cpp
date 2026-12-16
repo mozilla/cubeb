@@ -25,7 +25,7 @@ std::atomic<uint32_t> reclock_target_ms{20};
 std::atomic<uint32_t> reclock_max_ms{60};
 std::atomic<float> reclock_silence_threshold_dbfs{-50.0f};
 std::atomic<int> reclock_mode{reclock_mode_silence_aware};
-}
+} // namespace
 
 void
 cubeb_resampler_set_reclock_params(uint32_t target_ms, uint32_t max_ms,
