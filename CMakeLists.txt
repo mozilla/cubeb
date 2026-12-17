@@ -417,6 +417,8 @@ if(USE_AUDIOUNIT AND USE_AUDIOUNIT_RUST)
   target_link_libraries(cubeb PRIVATE
     debug "${PROJECT_SOURCE_DIR}/src/cubeb-coreaudio-rs/target/debug/libcubeb_coreaudio.a"
     optimized "${PROJECT_SOURCE_DIR}/src/cubeb-coreaudio-rs/target/release/libcubeb_coreaudio.a")
+  target_link_libraries(cubeb PRIVATE "-framework AVFoundation" "-framework Foundation")
+  list(APPEND private_libs_flags "-framework AVFoundation" "-framework Foundation")
 endif()
 
 find_package(Doxygen)
