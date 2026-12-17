@@ -2263,9 +2263,31 @@ TEST(cubeb, reclock_policy_sizes_and_window)
 
   reclock_policy underrun(p);
   underrun.decide({512, 512, 512}, quiet);
+  // Get past the 2 s warm-up, during which an underrun counts as startup.
+  const int warmup_callbacks = 2 * p.rate / 512 + 1;
+  for (int i = 0; i < warmup_callbacks; i++) {
+    underrun.decide({0, 1512, 512}, quiet);
+  }
   action = underrun.decide({0, 522, 512}, quiet);
   EXPECT_EQ(action.type, reclock_action::kind::hard_underrun);
   EXPECT_EQ(action.frames, underrun.target() + 512 - 522);
+  EXPECT_EQ(underrun.counters().hard_inserts, 1);
+}
+
+TEST(cubeb, reclock_underrun_during_warmup_is_startup)
+{
+  reclock_params p = {48000, 20, 60, -50.0f, reclock_mode_hard};
+  reclock_policy policy(p);
+  reclock_null_quiet quiet;
+
+  policy.decide({512, 512, 512}, quiet);
+  const long padded = policy.counters().startup_padded;
+  reclock_action action = policy.decide({0, 522, 512}, quiet);
+  EXPECT_EQ(action.type, reclock_action::kind::startup_underrun);
+  EXPECT_EQ(action.frames, policy.target() + 512 - 522);
+  EXPECT_EQ(policy.counters().startup_padded, padded + action.frames);
+  EXPECT_EQ(policy.counters().hard_inserts, 0);
+  EXPECT_EQ(policy.counters().hard_inserted_frames, 0);
 }
 
 TEST(cubeb, reclock_no_hard_actions_without_drift)

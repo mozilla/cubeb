@@ -53,6 +53,7 @@ struct reclock_action {
     pre_prime_silence,
     startup_trim,
     startup_pad,
+    startup_underrun,
     hard_underrun,
     hard_overflow,
     soft_drop,
@@ -174,17 +175,23 @@ public:
     const long fade = this->fade();
     const bool window_ended = note_headroom(headroom, need);
     warmup_frames_ += need;
+    const bool warming_up = warmup_frames_ <= 2 * rate();
 
     if (headroom < fade) {
       const long zeros = target + need - in.level;
-      counters_.hard_inserts++;
-      counters_.hard_inserted_frames += zeros;
       pending_ = 0;
       reset_window();
+      if (warming_up) {
+        counters_.startup_padded += zeros;
+        return reclock_action(reclock_action::kind::startup_underrun, zeros,
+                              fade);
+      }
+      counters_.hard_inserts++;
+      counters_.hard_inserted_frames += zeros;
       return reclock_action(reclock_action::kind::hard_underrun, zeros, fade);
     }
 
-    if (warmup_frames_ <= 2 * rate() && headroom > target + band()) {
+    if (warming_up && headroom > target + band()) {
       counters_.startup_trimmed += headroom - target;
       return reclock_action(reclock_action::kind::startup_trim,
                             headroom - target);
@@ -351,6 +358,7 @@ public:
     case kind::pre_prime_silence:
       cushion_.push_silence(action.frames * channels_);
       return;
+    case kind::startup_underrun:
     case kind::hard_underrun:
       fade_out_tail(action.fade);
       cushion_.push_silence(action.frames * channels_);
