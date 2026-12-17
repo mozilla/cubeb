@@ -2632,6 +2632,34 @@ copy_wide_string(const wchar_t * src)
   return copy;
 }
 
+/* Whether the input and output endpoints belong to the same audio device, and
+ * so likely share a clock. Assumes they do when this can't be determined. */
+bool
+wasapi_same_audio_device(cubeb_stream * stm)
+{
+  wasapi_default_devices defaults(stm->device_enumerator.get());
+  cubeb_device_info input_info;
+  if (wasapi_create_device(stm->context, input_info,
+                           stm->device_enumerator.get(),
+                           stm->input_device.get(), &defaults) != CUBEB_OK) {
+    return true;
+  }
+  cubeb_device_info output_info;
+  if (wasapi_create_device(stm->context, output_info,
+                           stm->device_enumerator.get(),
+                           stm->output_device.get(), &defaults) != CUBEB_OK) {
+    wasapi_destroy_device(&input_info);
+    return true;
+  }
+  bool same = !input_info.group_id[0] || !output_info.group_id[0] ||
+              !strcmp(input_info.group_id, output_info.group_id);
+  LOG("(%p) Input group id \"%s\", output group id \"%s\", same device: %d",
+      stm, input_info.group_id, output_info.group_id, same);
+  wasapi_destroy_device(&input_info);
+  wasapi_destroy_device(&output_info);
+  return same;
+}
+
 int
 setup_wasapi_stream(cubeb_stream * stm)
 {
@@ -2755,13 +2783,21 @@ setup_wasapi_stream(cubeb_stream * stm)
   cubeb_stream_params output_params = stm->output_mix_params;
   output_params.channels = stm->output_stream_params.channels;
 
+  cubeb_resampler_reclock reclock = CUBEB_RESAMPLER_RECLOCK_NONE;
+  if (has_input(stm) && has_real_output(stm) &&
+      !(stm->input_stream_params.prefs & CUBEB_STREAM_PREF_LOOPBACK) &&
+      !wasapi_same_audio_device(stm)) {
+    LOG("(%p) Reclocking duplex input", stm);
+    reclock = CUBEB_RESAMPLER_RECLOCK_INPUT;
+  }
+
   stm->resampler.reset(cubeb_resampler_create(
       stm, has_input(stm) ? &input_params : nullptr,
       has_real_output(stm) ? &output_params : nullptr, target_sample_rate,
       wasapi_data_callback, stm->user_ptr,
       stm->voice ? CUBEB_RESAMPLER_QUALITY_VOIP
                  : CUBEB_RESAMPLER_QUALITY_DESKTOP,
-      CUBEB_RESAMPLER_RECLOCK_NONE));
+      reclock));
   if (!stm->resampler) {
     LOG("Could not get a resampler");
     return CUBEB_ERROR;
